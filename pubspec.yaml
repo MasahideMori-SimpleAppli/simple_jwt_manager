@@ -16,4 +16,5 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
   http: ^1.6.0
+  material_ui: ^1.14.0
   simple_lint: ^2.0.0
