@@ -41,6 +41,13 @@ abstract class ROPCClientBase {
   // tokens
   final ROPCTokenBuffer _buff = ROPCTokenBuffer();
 
+  // 実行中のリフレッシュ処理。実行中でなければnull。
+  Future<ServerResponse>? _refreshing;
+
+  // サインアウトやサインインなどで保持トークンが切り替わるたびに増える番号。
+  // リフレッシュの応答が、切り替わる前のトークンに対するものかを判定する。
+  int _sessionId = 0;
+
   /// (en) See the constructor of each subclass for details.
   /// If you pass a URL that does not start with HTTPS,
   /// an exception will be thrown.
@@ -210,6 +217,9 @@ abstract class ROPCClientBase {
         try {
           // サーバーがトークンを返す仕様の場合は取得してログイン状態にする
           final Map<String, dynamic> tokens = jsonDecode(r.response!.body);
+          if (tokens[FJsonKeysFromServer.accessToken] != null) {
+            _invalidateRefresh();
+          }
           _updateJWTBuff(tokens);
           return r;
         } catch (e) {
@@ -290,6 +300,7 @@ abstract class ROPCClientBase {
         EnumPostEncodeType.urlEncoded);
     switch (r.resultStatus) {
       case EnumServerResponseStatus.success:
+        _invalidateRefresh();
         // RFC 6749 5.1: scopeが省略された場合は、要求したscopeと同一。
         return _storeTokenResponse(r, scope);
       case EnumServerResponseStatus.serverError:
@@ -372,9 +383,11 @@ abstract class ROPCClientBase {
   Future<ServerResponse> revokeRefreshToken() async {
     final ServerResponse r =
         await _revoke(_buff.refreshToken, FJsonKeysToServer.refreshToken);
-    if (r.resultStatus == EnumServerResponseStatus.success &&
-        _buff.refreshToken != null) {
-      _updateJWTBuff({FJsonKeysFromServer.refreshToken: null});
+    if (r.resultStatus == EnumServerResponseStatus.success) {
+      _invalidateRefresh();
+      if (_buff.refreshToken != null) {
+        _updateJWTBuff({FJsonKeysFromServer.refreshToken: null});
+      }
     }
     return r;
   }
@@ -405,7 +418,8 @@ abstract class ROPCClientBase {
   /// If the token has expired, an attempt is made to refresh
   /// it using the refresh token,
   /// but if that fails, null is returned.
-  /// Also, null is returned if the user is not signed in.
+  /// Also, null is returned if the user is not signed in, or if the user
+  /// signs out or signs in again while the token is being refreshed.
   /// If the server does not return expires_in, the access token is treated
   /// as valid. In that case, call refreshAndGetNewToken when
   /// a resource server rejects the token (e.g. HTTP 401).
@@ -415,7 +429,8 @@ abstract class ROPCClientBase {
   /// キャッシュされたトークンの期限が残っている場合、キャッシュされたトークンが返されます。
   /// トークンが期限切れの場合はリフレッシュトークンを使ってリフレッシュを試みますが、
   /// 失敗した場合はnullを返します。
-  /// また、サインイン状態では無い場合もnullが返されます。
+  /// また、サインイン状態では無い場合や、リフレッシュ中にサインアウトまたは
+  /// 再度のサインインが行われた場合もnullが返されます。
   /// サーバーがexpires_inを返さない場合、アクセストークンは有効とみなされます。
   /// その場合は、リソースサーバーにトークンを拒否されたとき（HTTP 401など）に
   /// refreshAndGetNewTokenを呼び出してください。
@@ -438,16 +453,46 @@ abstract class ROPCClientBase {
   /// The exception is when the server does not return expires_in
   /// (see getToken).
   /// This uses the refresh token to obtain a new token and caches it.
+  /// If a refresh is already in progress, no new request is sent and
+  /// the result of that refresh is returned.
+  /// If the user signs out or signs in again before the refresh completes,
+  /// its result is discarded and EnumServerResponseStatus.cancelled is returned.
   ///
   /// (ja) このメソッドは、通常は直接呼び出さないでください。
   /// 代わりに、getTokenを利用してください。
   /// 例外は、サーバーがexpires_inを返さない場合です（getTokenを参照）。
   /// これはリフレッシュトークンを使用して新しいトークンを取得し、キャッシュします。
-  Future<ServerResponse> refreshAndGetNewToken() async {
+  /// 既にリフレッシュの実行中であれば、新たなリクエストは送信せず、その結果を返します。
+  /// リフレッシュの完了前にサインアウトまたは再度のサインインが行われた場合は、
+  /// 結果を破棄してEnumServerResponseStatus.cancelledを返します。
+  Future<ServerResponse> refreshAndGetNewToken() {
+    final Future<ServerResponse>? running = _refreshing;
+    if (running != null) return running;
+    late final Future<ServerResponse> refresh;
+    refresh = _refresh().whenComplete(() {
+      // 無効化後に始まった、別のリフレッシュを消さないようにする。
+      if (identical(_refreshing, refresh)) {
+        _refreshing = null;
+      }
+    });
+    return _refreshing = refresh;
+  }
+
+  /// 実行中のリフレッシュを無効にし、その応答が保持トークンに反映されないようにします。
+  /// 保持トークンが別のセッションのものに切り替わるときに呼び出します。
+  void _invalidateRefresh() {
+    _sessionId++;
+    _refreshing = null;
+  }
+
+  /// リフレッシュトークンで新しいトークンを取得し、保持情報を更新します。
+  /// 同時に実行されないよう、refreshAndGetNewTokenからのみ呼び出します。
+  Future<ServerResponse> _refresh() async {
     if (_buff.refreshToken == null) {
       clearToken();
       return UtilServerResponse.signInRequired();
     }
+    final int sessionId = _sessionId;
     final r = await postRequest(
         _refreshUrl,
         {
@@ -456,6 +501,9 @@ abstract class ROPCClientBase {
           if (clientId != null) FJsonKeysToServer.clientId: clientId,
         },
         EnumPostEncodeType.urlEncoded);
+    if (sessionId != _sessionId) {
+      return UtilServerResponse.cancelled();
+    }
     switch (r.resultStatus) {
       case EnumServerResponseStatus.success:
         // RFC 6749 6: scopeが省略された場合は、元のscopeと同一。
@@ -521,6 +569,7 @@ abstract class ROPCClientBase {
   /// (ja) このクラスで管理しているアクセストークン、及びリフレッシュトークンをクリアします。
   /// スコープや期限などの付加情報についてもクリアされます。
   void clearToken() {
+    _invalidateRefresh();
     _buff.clear();
     _notifyUpdate();
   }

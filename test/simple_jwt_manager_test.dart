@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -93,6 +94,115 @@ void main() {
                     'refresh_token': 'RT',
                   }),
                   200)));
+    });
+  });
+
+  group('Concurrent getToken', () {
+    test('shares one refresh when refresh tokens are rotated', () async {
+      int refreshCount = 0;
+      String validRefreshToken = 'RT0';
+      final client = MockClient((req) async {
+        refreshCount++;
+        if (req.bodyFields['refresh_token'] != validRefreshToken) {
+          return http.Response(jsonEncode({'error': 'invalid_grant'}), 400);
+        }
+        validRefreshToken = 'RT$refreshCount';
+        return http.Response(
+            jsonEncode({
+              'access_token': 'AT$refreshCount',
+              'token_type': 'Bearer',
+              'expires_in': 0,
+              'refresh_token': validRefreshToken,
+            }),
+            200);
+      });
+      await http.runWithClient(() async {
+        final ropc = ROPCClient(
+            registerURL: 'https://example.com/register',
+            signInURL: 'https://example.com/sign-in',
+            refreshURL: 'https://example.com/refresh',
+            signOutURL: 'https://example.com/revoke',
+            deleteUserURL: 'https://example.com/delete',
+            savedData: {'refresh_token': 'RT0'});
+        expect(await Future.wait([ropc.getToken(), ropc.getToken()]),
+            ['AT1', 'AT1']);
+        expect(refreshCount, 1);
+        // 完了後は、次の期限切れで改めてリフレッシュされる。
+        expect(await ropc.getToken(), 'AT2');
+        expect(ropc.isSignedIn(), isTrue);
+      }, () => client);
+    });
+  });
+
+  group('Session change during refresh', () {
+    http.Response tokenResponse(String name) => http.Response(
+        jsonEncode({
+          'access_token': 'AT-$name',
+          'token_type': 'Bearer',
+          'expires_in': 0,
+          'refresh_token': 'RT-$name',
+        }),
+        200);
+
+    /// ユーザーAのリフレッシュの応答待ち中に[action]を実行し、
+    /// その後で[responseA]を返した時点のクライアントを返します。
+    Future<ROPCClient> runDuringRefresh(http.Response responseA,
+        Future<void> Function(ROPCClient ropc) action) async {
+      final gate = Completer<void>();
+      final client = MockClient((req) async {
+        switch (req.url.path) {
+          case '/sign-in':
+            return tokenResponse('B');
+          case '/refresh':
+            if (req.bodyFields['refresh_token'] == 'RT-B') {
+              return tokenResponse('B2');
+            }
+            await gate.future;
+            return responseA;
+          default:
+            return http.Response('', 200);
+        }
+      });
+      return http.runWithClient(() async {
+        final ropc = ROPCClient(
+            registerURL: 'https://example.com/register',
+            signInURL: 'https://example.com/sign-in',
+            refreshURL: 'https://example.com/refresh',
+            signOutURL: 'https://example.com/revoke',
+            deleteUserURL: 'https://example.com/delete',
+            savedData: {'refresh_token': 'RT-A'});
+        final Future<String?> pending = ropc.getToken();
+        await action(ropc);
+        gate.complete();
+        expect(await pending, isNull);
+        return ropc;
+      }, () => client);
+    }
+
+    test('sign-out is not undone', () async {
+      final ropc = await runDuringRefresh(
+          tokenResponse('A2'), (ropc) async => ropc.signOut());
+      expect(ropc.isSignedIn(), isFalse);
+    });
+
+    test('tokens of the new user are kept', () async {
+      for (final responseA in [
+        tokenResponse('A2'),
+        http.Response(jsonEncode({'error': 'invalid_grant'}), 400),
+      ]) {
+        final ropc = await runDuringRefresh(
+            responseA, (ropc) async => ropc.signIn('b@example.com', 'pw'));
+        expect(ropc.getAccessTokenBuff(), 'AT-B');
+        expect(ropc.getRefreshTokenBuff(), 'RT-B');
+      }
+    });
+
+    test('the new user does not share the old refresh', () async {
+      final ropc = await runDuringRefresh(tokenResponse('A2'), (ropc) async {
+        await ropc.signIn('b@example.com', 'pw');
+        expect(await ropc.getToken(), 'AT-B2');
+      });
+      expect(ropc.getAccessTokenBuff(), 'AT-B2');
     });
   });
 

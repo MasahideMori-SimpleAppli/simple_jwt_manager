@@ -1,3 +1,14 @@
+## 4.0.1 (2026-12-30)
+
+* Fixed an issue where concurrent `getToken` calls each sent a refresh request.
+  If the server rotates refresh tokens, the second request could fail and clear the tokens, signing the user out.
+  `getToken` and `refreshAndGetNewToken` now share a refresh that is already in progress on the same client.
+* Fixed an issue where the result of a token refresh was applied even if the user signed out or signed in again before it completed.
+  This could undo the sign-out, or replace or clear the tokens of the new user.
+  The result is now discarded: `getToken` returns `null`, and `refreshAndGetNewToken` returns `cancelled`.
+* Added an AI agent skill in `skills/`: `simple-jwt-manager-authentication`.
+  Run `dart run skills@ get` in your project to install.
+
 ## 4.0.0 (2026-11-03)
 
 This release aligns the behavior more strictly with RFC 6749 (OAuth 2.0) and RFC 7009 (Token Revocation).
